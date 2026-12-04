@@ -4,8 +4,9 @@ Uso (dentro del contenedor):
     docker compose exec api python -m evals.run_evals                 # modelo del .env
     docker compose exec api python -m evals.run_evals llama3.1:8b     # otro modelo, para comparar
     docker compose exec api python -m evals.run_evals --rapido        # 1 caso de cada tipo, para probar
-    # con LLM_PROVIDER=anthropic en el .env:
-    docker compose exec api python -m evals.run_evals claude-haiku-5-5 --etiqueta claude
+    # con LLM_PROVIDER=anthropic o azure_openai en el .env (usa el modelo/deployment del .env):
+    docker compose exec api python -m evals.run_evals --etiqueta claude
+    docker compose exec api python -m evals.run_evals --etiqueta azure
 
 Métricas por caso:
     herramientas_ok  1 si usó todas las herramientas que el caso necesita (sql, rag, mixto)
@@ -142,6 +143,8 @@ def main():
     # rag.get_llm() lee estos valores; el proveedor (ollama / anthropic) sale de LLM_PROVIDER
     if settings.llm_provider == "anthropic":
         settings.anthropic_model = args.modelo
+    elif settings.llm_provider == "azure_openai":
+        settings.azure_openai_deployment = args.modelo.removeprefix("azure-")
     else:
         settings.llm_model = args.modelo
     data = DATASET
@@ -202,7 +205,7 @@ def main():
     print("\nPromedios:", json.dumps(resumen, ensure_ascii=False))
 
     etiqueta = f"_{args.etiqueta}" if args.etiqueta else ""
-    salida = Path(__file__).parent / "resultados" / f"{args.modelo.replace(':', '_')}{etiqueta}.json"
+    salida = Path(__file__).parent / "resultados" / f"{args.modelo.replace(':', '_').replace('/', '_')}{etiqueta}.json"
     salida.parent.mkdir(exist_ok=True)
     salida.write_text(json.dumps({"modelo": args.modelo, "promedios": resumen, "casos": filas},
                                  ensure_ascii=False, indent=2), encoding="utf-8")

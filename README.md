@@ -332,10 +332,17 @@ Si ya tenías el volumen de MySQL de pasos anteriores, el script nuevo no corre 
 Get-Content db/init/03_acciones.sql | docker compose exec -T db mysql -uroot -p<MYSQL_ROOT_PASSWORD> planta
 ```
 
-### Claude como proveedor (Anthropic tool use)
+### Proveedores: Ollama, Claude (Anthropic) y Azure OpenAI
 
-`LLM_PROVIDER=anthropic` + `ANTHROPIC_API_KEY` cambia el modelo del agente y del text-to-SQL a Claude, con tool use nativo
-y las mismas herramientas. Los embeddings siguen locales (el índice de ChromaDB no cambia).
+`LLM_PROVIDER` cambia el modelo del agente y del text-to-SQL sin tocar las herramientas, los guardrails ni las evals:
+
+| `LLM_PROVIDER` | Modelo | Autenticación |
+|---|---|---|
+| `ollama` (default) | `LLM_MODEL`, local | ninguna |
+| `anthropic` | `ANTHROPIC_MODEL`, tool use nativo | `ANTHROPIC_API_KEY` |
+| `azure_openai` | deployment `AZURE_OPENAI_DEPLOYMENT` | `AZURE_OPENAI_API_KEY`, o Entra ID (service principal / Managed Identity) si el recurso no permite keys |
+
+ Los embeddings siguen locales (el índice de ChromaDB no cambia).
 `max_retries=3` reintenta con backoff los errores transitorios (429, 529 overloaded, 5xx, timeouts).
 El agente lee `message.text` en lugar de `message.content`, porque Claude devuelve el contenido como bloques.
 
@@ -343,6 +350,7 @@ Comparar proveedores con las mismas evals (15 casos + 3 de acciones):
 
 ```bash
 docker compose exec api python -m evals.run_evals --etiqueta ollama        # LLM_PROVIDER=ollama
+docker compose exec api python -m evals.run_evals --etiqueta azure         # LLM_PROVIDER=azure_openai
 docker compose exec api python -m evals.run_evals --etiqueta claude        # LLM_PROVIDER=anthropic
 ```
 
@@ -391,9 +399,10 @@ Claude Code: `claude mcp add asistente-interno -- docker compose exec -T api pyt
 docker compose exec api python -m pytest -q
 ```
 
-33 tests sin MySQL, Ollama ni Slack: reglas de transición, validación de la salida del modelo, firma de Slack
+37 tests sin MySQL, Ollama ni Slack: reglas de transición, validación de la salida del modelo, firma de Slack
 (válida, alterada, vieja), reintentos (5xx, 429 con `Retry-After`, red, 4xx sin reintento), endpoints de Slack,
-el agente con un LLM falso (incluido el contenido en bloques de Claude) y la lista de herramientas MCP.
+el agente con un LLM falso (incluido el contenido en bloques de Claude), tool calling de Azure OpenAI con respuestas HTTP simuladas
+y la lista de herramientas MCP.
 
 ## Datos de ejemplo
 

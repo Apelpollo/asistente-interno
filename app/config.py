@@ -15,10 +15,15 @@ class Settings:
     llm_model: str = os.getenv("LLM_MODEL", "qwen2.5:7b")
     embed_model: str = os.getenv("EMBED_MODEL", "nomic-embed-text")
 
-    # Proveedor del LLM del agente: "ollama" (local, default) o "anthropic" (Claude por API).
+    # Proveedor del LLM del agente: "ollama" (local, default), "anthropic" (Claude por API)
+    # o "azure_openai" (GPT desplegado en tu recurso de Azure OpenAI).
     # Los embeddings siempre son locales (nomic-embed-text): el índice de ChromaDB no cambia.
     llm_provider: str = os.getenv("LLM_PROVIDER", "ollama").lower()
     anthropic_model: str = os.getenv("ANTHROPIC_MODEL", "claude-haiku-5-5")
+    azure_openai_endpoint: str = os.getenv("AZURE_OPENAI_ENDPOINT", "")
+    azure_openai_deployment: str = os.getenv("AZURE_OPENAI_DEPLOYMENT", "")  # nombre del deployment, no del modelo
+    azure_openai_api_version: str = os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21")
+    azure_openai_api_key: str = os.getenv("AZURE_OPENAI_API_KEY", "")  # vacío = Entra ID (sin keys)
     llm_max_retries: int = int(os.getenv("LLM_MAX_RETRIES", "3"))  # 429/5xx/timeouts con backoff exponencial
     llm_timeout_s: float = float(os.getenv("LLM_TIMEOUT_S", "60"))
 

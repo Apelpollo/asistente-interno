@@ -48,6 +48,8 @@ def get_llm() -> BaseChatModel:
     los errores transitorios (429 rate limit, 529 overloaded, 5xx, timeouts); los errores de
     request (400, 401) no se reintentan porque fallarían igual.
     """
+    if settings.llm_provider == "azure_openai":
+        return _azure_openai()
     if settings.llm_provider == "anthropic":
         from langchain_anthropic import ChatAnthropic  # solo se importa si se usa
 
@@ -56,9 +58,37 @@ def get_llm() -> BaseChatModel:
     return ChatOllama(model=settings.llm_model, base_url=settings.ollama_base_url, temperature=0)
 
 
+def _azure_openai() -> BaseChatModel:
+    """GPT en Azure OpenAI. Dos formas de autenticarse:
+    - AZURE_OPENAI_API_KEY si el recurso tiene las keys activas.
+    - Sin key: Entra ID con DefaultAzureCredential (variables AZURE_CLIENT_ID / AZURE_TENANT_ID /
+      AZURE_CLIENT_SECRET de un service principal, o Managed Identity cuando corre en Azure).
+      Es lo que se usa cuando el recurso tiene disableLocalAuth=true.
+    """
+    from langchain_openai import AzureChatOpenAI
+
+    if not (settings.azure_openai_endpoint and settings.azure_openai_deployment):
+        raise RuntimeError("Faltan AZURE_OPENAI_ENDPOINT y/o AZURE_OPENAI_DEPLOYMENT en el .env")
+    comunes = dict(azure_endpoint=settings.azure_openai_endpoint,
+                   azure_deployment=settings.azure_openai_deployment,
+                   api_version=settings.azure_openai_api_version, temperature=0,
+                   max_retries=settings.llm_max_retries, timeout=settings.llm_timeout_s)
+    if settings.azure_openai_api_key:
+        return AzureChatOpenAI(api_key=settings.azure_openai_api_key, **comunes)
+
+    from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+
+    token = get_bearer_token_provider(DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default")
+    return AzureChatOpenAI(azure_ad_token_provider=token, **comunes)
+
+
 def modelo_activo() -> str:
     """Nombre del modelo en uso, para trazas, evals y resultados."""
-    return settings.anthropic_model if settings.llm_provider == "anthropic" else settings.llm_model
+    if settings.llm_provider == "anthropic":
+        return settings.anthropic_model
+    if settings.llm_provider == "azure_openai":
+        return f"azure-{settings.azure_openai_deployment}"
+    return settings.llm_model
 
 
 def get_store(embeddings: Embeddings | None = None) -> Chroma:

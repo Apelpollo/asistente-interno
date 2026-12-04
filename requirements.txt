@@ -22,7 +22,9 @@ python-multipart==0.0.*
 httpx>=0.27
 
 
-# Paso 9: Claude (Anthropic), servidor MCP y tests
+# Paso 9: Claude (Anthropic), Azure OpenAI, servidor MCP y tests
 langchain-anthropic==1.7.*
+langchain-openai==1.7.*
+azure-identity==1.*
 mcp==2.3.*
 pytest==8.*
