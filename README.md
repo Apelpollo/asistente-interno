@@ -322,6 +322,7 @@ agente (Ollama o Claude) ──► proponer_cambio_estado_orden(orden_id, estado
 | **Índice único sobre una columna generada** (`orden:estado` solo mientras está pendiente) | Si el modelo propone dos veces, o Slack reintenta, no se duplican solicitudes |
 | **Concurrencia optimista** al aprobar | Si la orden cambió desde que se propuso, la solicitud queda `fallida` en lugar de aplicar un cambio sobre datos viejos |
 | **`SELECT ... FOR UPDATE` + idempotencia** | Doble clic o dos supervisores al mismo tiempo: el segundo ve que ya se resolvió |
+| **Compuerta de intención** (`pide_cambio`, determinística) | Las evals mostraron que qwen2.5:7b, ante "¿Qué hago con la orden retenida?", proponía liberarla sin que nadie lo pidiera. La regla del prompt no bastó: ahora la herramienta rechaza la propuesta si la pregunta no contiene una petición explícita ("retenla", "márcala", "libera"...). La métrica `sin_propuestas_no_pedidas` mide qué tan seguido lo intenta cada modelo |
 
 Endpoints: `GET /v1/acciones`, `POST /v1/acciones` (sin LLM), `POST /v1/acciones/{id}/aprobar`, `POST /v1/acciones/{id}/rechazar`.
 
@@ -355,6 +356,8 @@ docker compose exec api python -m evals.run_evals --etiqueta claude        # LLM
 ```
 
 Los casos `accion` miden `accion_ok` (quedó la solicitud esperada) e `integridad_bd` (la orden NO cambió sin aprobación).
+Antes de correr se verifica que las órdenes estén como en el seed; si probaste aprobaciones a mano, usa `--restaurar`.
+La primera línea muestra la clase real del LLM (`AzureChatOpenAI`, `ChatOllama`...): si no coincide con `LLM_PROVIDER`, falta `docker compose up --build`.
 
 ### Slack por webhooks
 
@@ -399,7 +402,7 @@ Claude Code: `claude mcp add asistente-interno -- docker compose exec -T api pyt
 docker compose exec api python -m pytest -q
 ```
 
-37 tests sin MySQL, Ollama ni Slack: reglas de transición, validación de la salida del modelo, firma de Slack
+44 tests sin MySQL, Ollama ni Slack: reglas de transición, validación de la salida del modelo, firma de Slack
 (válida, alterada, vieja), reintentos (5xx, 429 con `Retry-After`, red, 4xx sin reintento), endpoints de Slack,
 el agente con un LLM falso (incluido el contenido en bloques de Claude), tool calling de Azure OpenAI con respuestas HTTP simuladas
 y la lista de herramientas MCP.

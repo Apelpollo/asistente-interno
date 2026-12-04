@@ -118,6 +118,9 @@ def build_tools(sql_llm: BaseChatModel | None = None, embeddings: Embeddings | N
         orden_id: id numérico de la orden (confírmalo antes con consultar_base_datos).
         estado_nuevo: uno de planeada, en_proceso, terminada, retenida.
         motivo: por qué se pide el cambio, con los datos concretos del caso (mínimo 10 caracteres)."""
+        if pregunta_origen is not None and not acciones.pide_cambio(pregunta_origen):
+            return ("PROPUESTA RECHAZADA, no se registró nada: el usuario no pidió cambiar el estado de ninguna orden. "
+                    "Solo responde su pregunta: explica qué procede según los documentos, sin proponer cambios.")
         try:
             a = acciones.proponer(orden_id, estado_nuevo, motivo, origen=origen, pregunta=pregunta_origen)
         except acciones.AccionInvalida as e:

@@ -16,6 +16,8 @@ Seguridad en capas:
   - Reglas de transición en código: retenida -> terminada, por ejemplo, nunca se puede proponer.
 """
 import logging
+import re
+import unicodedata
 from typing import Literal
 
 import pymysql
@@ -35,6 +37,27 @@ TRANSICIONES: dict[str, set[str]] = {
     "retenida": {"en_proceso"},
     "terminada": set(),
 }
+
+
+# Verbos que expresan una petición explícita de cambio ("retenla", "márcala en proceso", "libera la orden").
+# Se comparan sin acentos y con límite de palabra: "retenida" o "terminada" (adjetivos) NO cuentan.
+_PIDE_CAMBIO = re.compile(
+    r"\b(reten(la|lo|las|los|er|erla|ga|gan|gamos|emos)?|libera(la|r|rla)?|liberen?|libere"
+    r"|marca(la|r|rla)?|marquen?|cambia(la|r|rla)?|cambien?|pon(la|er|erla)?|ponga"
+    r"|termina(la|r|rla)?|terminen?|inicia(la|r|rla)?|inicien?|arranca(la|r|rla)?|arrancamos|arranquen?"
+    r"|pasala|pasarla|pasar a|hold|release|mark|change|set|put|start|finish)\b")
+
+
+def pide_cambio(texto: str | None) -> bool:
+    """True si el usuario pidió explícitamente cambiar algo.
+
+    Capa determinística antes de la herramienta: las evals mostraron que qwen2.5:7b, ante
+    "¿Qué hago con la orden retenida?", proponía liberarla sin que nadie lo pidiera. La regla del
+    prompt no bastó; esta revisión no depende del modelo.
+    """
+    t = unicodedata.normalize("NFKD", (texto or "").lower())
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    return bool(_PIDE_CAMBIO.search(t))
 
 
 class AccionInvalida(Exception):

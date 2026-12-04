@@ -1,6 +1,8 @@
 """El agente con la herramienta de acciones (LLM falso) y el servidor MCP."""
 import asyncio
 
+import pytest
+
 from langchain_core.messages import AIMessage
 
 from app import acciones, agent
@@ -72,3 +74,23 @@ def test_mcp_expone_herramientas_pero_no_aprobar():
     assert nombres == {"buscar_documentos", "consultar_base_datos", "preguntar_agente",
                        "listar_acciones_pendientes", "proponer_cambio_estado_orden"}
     assert not any("aprob" in n for n in nombres)  # la aprobación es solo humana
+
+
+def test_compuerta_bloquea_propuestas_no_pedidas(monkeypatch):
+    """Caso real encontrado por las evals: qwen2.5:7b proponía liberar la orden ante '¿Qué hago con...?'."""
+    monkeypatch.setattr(acciones, "proponer", lambda *a, **k: pytest.fail("no debió registrar nada"))
+    llm = LLMFalso([llamada(4, "en_proceso"), AIMessage(content="Según el PR-07, se investiga la causa.")])
+    r = agent._run("¿Qué hago con la orden retenida de bombas de infusión?", llm=llm)
+    assert "el usuario no pidió cambiar" in r["pasos"][0]["resultado"]
+
+
+@pytest.mark.parametrize("texto,esperado", [
+    ("La orden 2 salió con un defecto crítico. Retenla.", True),
+    ("Ya arrancamos la orden 5, márcala como en proceso.", True),
+    ("Libera la orden 4, ya se investigó", True),
+    ("¿Qué hago con la orden retenida?", False),
+    ("¿Cuánto tiempo puede permanecer retenida una orden?", False),
+    ("¿Qué orden está terminada?", False),
+])
+def test_pide_cambio(texto, esperado):
+    assert acciones.pide_cambio(texto) is esperado
