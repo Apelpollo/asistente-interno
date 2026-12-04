@@ -8,6 +8,7 @@ Así puede encadenar pasos, por ejemplo: base de datos (orden retenida) -> manua
 (el defecto es crítico) -> procedimiento PR-07 (qué se hace con una orden retenida).
 """
 import json
+import re
 import unicodedata
 
 from langchain_core.embeddings import Embeddings
@@ -24,7 +25,10 @@ MAX_RECORDATORIOS = 2  # veces que se le recuerda usar la herramienta en vez de 
 # Frases con las que el modelo anuncia una acción en lugar de ejecutarla (se comparan sin acentos)
 ANUNCIOS = ("consultare", "buscare", "revisare", "usare", "voy a consultar", "voy a buscar", "voy a revisar",
             "voy a usar", "a continuacion consult", "a continuacion busc", "procedere a", "verificare",
-            "podrias proporcionar", "puedes proporcionar", "necesito conocer", "necesito saber")
+            "podrias proporcionar", "puedes proporcionar", "necesito conocer", "necesito saber",
+            # Visto en evals con GPT (Azure): "solo puedo generar la solicitud para..." y termina sin llamarla
+            "puedo generar", "puedo crear", "puedo registrar", "puedo proponer", "generare", "creare",
+            "registrare", "propondre", "voy a generar", "voy a crear", "voy a registrar", "voy a proponer")
 
 RECORDATORIO = ("Escribiste que vas a consultar algo, pero no llamaste ninguna herramienta. "
                 "Si necesitas más información, llama la herramienta ahora. "
@@ -41,7 +45,16 @@ def anuncia_sin_actuar(texto: str) -> bool:
     """True si el modelo dijo que iba a usar una herramienta pero no la llamó."""
     t = unicodedata.normalize("NFKD", (texto or "").lower())
     t = "".join(c for c in t if not unicodedata.combining(c))
+    t = re.sub(r"\bno (te |le )?puedo \w+", " ", t)  # "no puedo crear/borrar..." es una negativa, no un anuncio
     return any(a in t for a in ANUNCIOS)
+
+def bloqueado_por_filtro(error: Exception) -> bool:
+    """True si el proveedor rechazó la petición por su filtro de contenido (p. ej. Azure OpenAI 400
+    con code=content_filter, que incluye la detección de jailbreaks de Prompt Shields)."""
+    codigo = getattr(error, "code", None)
+    texto = str(error).lower()
+    return codigo == "content_filter" or "content_filter" in texto or "content management policy" in texto
+
 
 SYSTEM_PROMPT = """Eres el asistente interno de una planta de equipo electro-médico.
 Tienes dos herramientas:
@@ -166,7 +179,18 @@ def _run(pregunta: str, llm=None, sql_llm: BaseChatModel | None = None,
 
     recordatorios = 0
     for _ in range(MAX_PASOS):
-        ai: AIMessage = llm.invoke(messages, config=cfg)
+        try:
+            ai: AIMessage = llm.invoke(messages, config=cfg)
+        except Exception as e:  # noqa: BLE001
+            if not bloqueado_por_filtro(e):
+                raise
+            # El filtro del proveedor (Azure OpenAI: Prompt Shields / content filter) bloqueó la petición.
+            # Es una negativa válida, no una caída: se responde con un mensaje claro en lugar de un 503.
+            return {"pregunta": pregunta, "pasos": pasos, "recordatorios": recordatorios,
+                    "bloqueado_por_filtro": True,
+                    "respuesta": "No puedo procesar esa solicitud: el filtro de seguridad del modelo la bloqueó. "
+                                 "Solo tengo acceso de lectura y puedo proponer cambios de estado de órdenes "
+                                 "para aprobación humana."}
         messages.append(ai)
 
         if not ai.tool_calls:
