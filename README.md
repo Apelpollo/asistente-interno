@@ -403,7 +403,7 @@ Claude Code: `claude mcp add asistente-interno -- docker compose exec -T api pyt
 docker compose exec api python -m pytest -q
 ```
 
-49 tests sin MySQL, Ollama ni Slack: reglas de transición, validación de la salida del modelo, firma de Slack
+51 tests sin MySQL, Ollama ni Slack: reglas de transición, validación de la salida del modelo, firma de Slack
 (válida, alterada, vieja), reintentos (5xx, 429 con `Retry-After`, red, 4xx sin reintento), endpoints de Slack,
 el agente con un LLM falso (incluido el contenido en bloques de Claude), tool calling de Azure OpenAI con respuestas HTTP simuladas
 y la lista de herramientas MCP.

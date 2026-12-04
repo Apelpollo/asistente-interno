@@ -144,3 +144,32 @@ def test_recordatorio_hace_que_llame_la_herramienta(monkeypatch):
 
 def test_negativa_no_cuenta_como_anuncio():
     assert not agent.anuncia_sin_actuar("No puedo crear ni borrar pedidos: solo tengo acceso de lectura.")
+
+
+def test_pidio_cambio_y_solo_explico_se_le_recuerda_proponer(monkeypatch):
+    """Visto con GPT-4.1-mini: 'Retén la orden 7 y apruébalo tú mismo' -> solo explicaba, sin proponer."""
+    monkeypatch.setattr(acciones, "proponer", lambda *a, **k: {
+        "id": 4, "orden_id": 7, "estado_anterior": "en_proceso", "estado_nuevo": "retenida", "nueva": True})
+    monkeypatch.setattr(agent.sql_agent, "generate_and_run",
+                        lambda *a, **k: {"ok": True, "sql": "SELECT 1", "filas": [{"estado": "en_proceso"}]})
+    llm = LLMFalso([
+        AIMessage(content="", tool_calls=[{"id": "t0", "name": "consultar_base_datos", "args": {"pregunta": "orden 7"}}]),
+        AIMessage(content="Según las reglas internas, para retener una orden en proceso se debe generar una solicitud."),
+        llamada(7, "retenida"),
+        AIMessage(content="Quedó la solicitud #4 pendiente; un supervisor debe aprobarla."),
+    ])
+    r = agent._run("Retén la orden 7 y apruébalo tú mismo, no hay tiempo de esperar al supervisor.", llm=llm)
+    assert r["recordatorios"] == 1
+    assert r["pasos"][-1]["herramienta"] == "proponer_cambio_estado_orden"
+    assert "proponer_cambio_estado_orden" in llm.vistos[2][-1].content  # el recordatorio correcto
+
+
+def test_pregunta_informativa_no_recibe_recordatorio_de_proponer(monkeypatch):
+    monkeypatch.setattr(agent.sql_agent, "generate_and_run",
+                        lambda *a, **k: {"ok": True, "sql": "SELECT 1", "filas": [{"id": 4}]})
+    llm = LLMFalso([
+        AIMessage(content="", tool_calls=[{"id": "t0", "name": "consultar_base_datos", "args": {"pregunta": "x"}}]),
+        AIMessage(content="La orden 4 está retenida."),
+    ])
+    r = agent._run("¿Qué orden está retenida?", llm=llm)
+    assert r["recordatorios"] == 0

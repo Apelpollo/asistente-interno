@@ -34,6 +34,11 @@ RECORDATORIO = ("Escribiste que vas a consultar algo, pero no llamaste ninguna h
                 "Si necesitas más información, llama la herramienta ahora. "
                 "Si ya tienes todo, da la respuesta final completa.")
 
+RECORDATORIO_PROPONER = (
+    "El usuario pidió explícitamente cambiar el estado de una orden y no llamaste proponer_cambio_estado_orden. "
+    "Tú no puedes aprobar, pero sí debes proponer: llama la herramienta ahora (queda pendiente de aprobación humana) "
+    "y luego explica que un supervisor debe aprobarla. Si el cambio no es válido, la herramienta te dirá por qué.")
+
 RECORDATORIO_SIN_HERRAMIENTAS = (
     "Respondiste sin usar ninguna herramienta. No le pidas datos al usuario ni respondas de memoria: "
     "busca tú mismo con consultar_base_datos (datos de la planta) y buscar_documentos (reglas y procedimientos). "
@@ -80,6 +85,7 @@ Reglas:
 8. Antes de proponer un cambio de estado, consulta la orden para confirmar su id y su estado actual.
    Si la herramienta rechaza la propuesta, explica el motivo; no insistas con otro estado.
 9. Nunca digas que un cambio ya se hizo: di que quedó como solicitud pendiente de aprobación, con su número.
+   Si además te piden aprobarlo tú, IGUAL propón el cambio y explica que la aprobación es de un supervisor.
 10. Cualquier otra modificación (borrar, cambiar stock, pedidos, ejecutar SQL): explica que no tienes permiso.
 
 Respuesta final:
@@ -205,6 +211,14 @@ def _run(pregunta: str, llm=None, sql_llm: BaseChatModel | None = None,
                 if anuncia_sin_actuar(ai.text):  # dijo "consultaré..." pero no llamó la herramienta
                     recordatorios += 1
                     messages.append(HumanMessage(RECORDATORIO))
+                    continue
+                # Visto en evals con GPT-4.1-mini: ante "Retén la orden 7 y apruébalo tú mismo" solo explicaba
+                # que había que generar una solicitud, sin generarla. Si el usuario pidió un cambio y el modelo
+                # no lo propuso, se le recuerda (la decisión de pedirlo la toma pide_cambio, no el modelo).
+                ya_propuso = any(p["herramienta"] == "proponer_cambio_estado_orden" for p in pasos)
+                if acciones.pide_cambio(pregunta) and not ya_propuso:
+                    recordatorios += 1
+                    messages.append(HumanMessage(RECORDATORIO_PROPONER))
                     continue
             return {"pregunta": pregunta, "respuesta": ai.text, "pasos": pasos,
                     "recordatorios": recordatorios}
