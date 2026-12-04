@@ -210,7 +210,7 @@ def generate_and_run(pregunta: str, llm: BaseChatModel | None = None) -> dict:
     esquema = schema_for_llm()
     tablas = allowed_tables()
 
-    sql_generado = extract_sql((SQL_PROMPT | llm).invoke({"esquema": esquema, "pregunta": pregunta}).content)
+    sql_generado = extract_sql((SQL_PROMPT | llm).invoke({"esquema": esquema, "pregunta": pregunta}).text)
     intentos = [sql_generado]
 
     # Un reintento: si MySQL marca error, el modelo ve el error y corrige
@@ -229,7 +229,7 @@ def generate_and_run(pregunta: str, llm: BaseChatModel | None = None) -> dict:
                 return {"ok": False, "rechazado": False, "sql": sql_generado, "intentos": intentos,
                         "motivo": str(e), "filas": []}
             sql_generado = extract_sql((RETRY_PROMPT | llm).invoke(
-                {"esquema": esquema, "pregunta": pregunta, "sql": sql_generado, "error": str(e)}).content)
+                {"esquema": esquema, "pregunta": pregunta, "sql": sql_generado, "error": str(e)}).text)
             intentos.append(sql_generado)
 
 
@@ -243,5 +243,5 @@ def ask(pregunta: str, llm: BaseChatModel | None = None) -> dict:
 
     filas_json = json.dumps(r["filas"][:50], ensure_ascii=False)
     respuesta = (ANSWER_PROMPT | llm).invoke(
-        {"pregunta": pregunta, "sql": r["sql"], "n": len(r["filas"]), "filas": filas_json}).content
+        {"pregunta": pregunta, "sql": r["sql"], "n": len(r["filas"]), "filas": filas_json}).text
     return {"pregunta": pregunta, **r, "respuesta": respuesta}

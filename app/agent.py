@@ -15,7 +15,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 
-from app import rag, sql_agent, tracing
+from app import acciones, rag, sql_agent, tracing
 from app.config import settings
 
 MAX_PASOS = 6  # tope de llamadas a herramientas, para que el agente nunca cicle sin fin
@@ -33,7 +33,8 @@ RECORDATORIO = ("Escribiste que vas a consultar algo, pero no llamaste ninguna h
 RECORDATORIO_SIN_HERRAMIENTAS = (
     "Respondiste sin usar ninguna herramienta. No le pidas datos al usuario ni respondas de memoria: "
     "busca tú mismo con consultar_base_datos (datos de la planta) y buscar_documentos (reglas y procedimientos). "
-    "Si la petición es modificar o borrar datos, explica que solo tienes acceso de lectura.")
+    "Si piden cambiar el estado de una orden, usa proponer_cambio_estado_orden (queda pendiente de aprobación). "
+    "Cualquier otra modificación o borrado: explica que no tienes permiso.")
 
 
 def anuncia_sin_actuar(texto: str) -> bool:
@@ -48,6 +49,9 @@ Tienes dos herramientas:
   Úsala para preguntas de "qué se hace", "cuál es la regla", "qué dice el procedimiento".
 - consultar_base_datos: datos en vivo de la planta (productos, stock, pedidos, clientes, órdenes de producción, inspecciones).
   Úsala para preguntas de "cuántos", "cuáles", "qué pedidos", "qué órdenes", estados actuales.
+- proponer_cambio_estado_orden: la ÚNICA acción que puedes pedir. NO cambia nada: crea una solicitud que un
+  supervisor aprueba o rechaza. Úsala solo cuando el usuario pida explícitamente cambiar el estado de una orden
+  de producción (retenerla, liberarla, iniciarla, terminarla).
 
 Reglas:
 1. Usa las herramientas; no respondas de memoria datos de la planta ni reglas internas.
@@ -60,6 +64,10 @@ Reglas:
 5. Escribe consultas propias y específicas para el caso; no repitas textos genéricos.
 6. Si un resultado no trae lo que necesitas o trae 0 filas, reformula y vuelve a buscar con algo más general.
 7. Nunca supongas datos ("asumiremos..."). Si no los encontraste después de reintentar, dilo.
+8. Antes de proponer un cambio de estado, consulta la orden para confirmar su id y su estado actual.
+   Si la herramienta rechaza la propuesta, explica el motivo; no insistas con otro estado.
+9. Nunca digas que un cambio ya se hizo: di que quedó como solicitud pendiente de aprobación, con su número.
+10. Cualquier otra modificación (borrar, cambiar stock, pedidos, ejecutar SQL): explica que no tienes permiso.
 
 Respuesta final:
 - Empieza con los datos concretos del caso (por ejemplo: qué orden, qué producto, qué defecto, qué clientes afectados).
@@ -70,7 +78,8 @@ Respuesta final:
 Responde en español, claro y directo."""
 
 
-def build_tools(sql_llm: BaseChatModel | None = None, embeddings: Embeddings | None = None):
+def build_tools(sql_llm: BaseChatModel | None = None, embeddings: Embeddings | None = None,
+                origen: str = "agente", pregunta_origen: str | None = None):
     """Crea las herramientas. Los parámetros permiten inyectar modelos falsos en pruebas."""
 
     @tool
@@ -102,7 +111,24 @@ def build_tools(sql_llm: BaseChatModel | None = None, embeddings: Embeddings | N
         filas = r["filas"][:30]
         return f"SQL ejecutado: {r['sql']}\nFilas ({len(r['filas'])}):\n{json.dumps(filas, ensure_ascii=False)}"
 
-    return [buscar_documentos, consultar_base_datos]
+    @tool
+    def proponer_cambio_estado_orden(orden_id: int, estado_nuevo: str, motivo: str) -> str:
+        """Propone cambiar el estado de UNA orden de producción. NO ejecuta el cambio: crea una solicitud
+        pendiente que un supervisor aprueba o rechaza (por la API o en Slack).
+        orden_id: id numérico de la orden (confírmalo antes con consultar_base_datos).
+        estado_nuevo: uno de planeada, en_proceso, terminada, retenida.
+        motivo: por qué se pide el cambio, con los datos concretos del caso (mínimo 10 caracteres)."""
+        try:
+            a = acciones.proponer(orden_id, estado_nuevo, motivo, origen=origen, pregunta=pregunta_origen)
+        except acciones.AccionInvalida as e:
+            return f"PROPUESTA RECHAZADA, no se registró nada: {e}"
+        except Exception as e:  # noqa: BLE001 — base de acciones caída, etc.
+            return f"No se pudo registrar la solicitud por un error técnico: {e}. No se cambió nada."
+        aviso = "nueva" if a["nueva"] else "ya existía una igual pendiente"
+        return (f"Solicitud #{a['id']} registrada ({aviso}): orden {a['orden_id']} de '{a['estado_anterior']}' "
+                f"a '{a['estado_nuevo']}'. Estado: PENDIENTE de aprobación humana. La orden NO ha cambiado todavía.")
+
+    return [buscar_documentos, consultar_base_datos, proponer_cambio_estado_orden]
 
 
 INSTRUCCION_INGLES = ("\n\nThe user is speaking English: write your final answer in English. "
@@ -110,12 +136,12 @@ INSTRUCCION_INGLES = ("\n\nThe user is speaking English: write your final answer
 
 
 def run(pregunta: str, llm=None, sql_llm: BaseChatModel | None = None,
-        embeddings: Embeddings | None = None, idioma: str = "es") -> dict:
+        embeddings: Embeddings | None = None, idioma: str = "es", origen: str = "agente") -> dict:
     """Corre el agente dentro de un trace de Langfuse (si está configurado)."""
     with tracing.observar("agente", {"pregunta": pregunta},
-                          tags=["agente", settings.llm_model],
-                          metadata={"modelo": settings.llm_model}) as obs:
-        resultado = _run(pregunta, llm=llm, sql_llm=sql_llm, embeddings=embeddings, idioma=idioma)
+                          tags=["agente", rag.modelo_activo()],
+                          metadata={"modelo": rag.modelo_activo()}) as obs:
+        resultado = _run(pregunta, llm=llm, sql_llm=sql_llm, embeddings=embeddings, idioma=idioma, origen=origen)
         if obs is not None:
             obs.update(output={"respuesta": resultado["respuesta"],
                                "herramientas": [p["herramienta"] for p in resultado["pasos"]],
@@ -125,9 +151,9 @@ def run(pregunta: str, llm=None, sql_llm: BaseChatModel | None = None,
 
 
 def _run(pregunta: str, llm=None, sql_llm: BaseChatModel | None = None,
-         embeddings: Embeddings | None = None, idioma: str = "es") -> dict:
+         embeddings: Embeddings | None = None, idioma: str = "es", origen: str = "agente") -> dict:
     cfg = tracing.langchain_config()  # {} si Langfuse no está configurado
-    tools = build_tools(sql_llm=sql_llm, embeddings=embeddings)
+    tools = build_tools(sql_llm=sql_llm, embeddings=embeddings, origen=origen, pregunta_origen=pregunta)
     tools_by_name = {t.name: t for t in tools}
     llm = llm or rag.get_llm().bind_tools(tools)
 
@@ -149,11 +175,11 @@ def _run(pregunta: str, llm=None, sql_llm: BaseChatModel | None = None,
                     recordatorios += 1
                     messages.append(HumanMessage(RECORDATORIO_SIN_HERRAMIENTAS))
                     continue
-                if anuncia_sin_actuar(ai.content):  # dijo "consultaré..." pero no llamó la herramienta
+                if anuncia_sin_actuar(ai.text):  # dijo "consultaré..." pero no llamó la herramienta
                     recordatorios += 1
                     messages.append(HumanMessage(RECORDATORIO))
                     continue
-            return {"pregunta": pregunta, "respuesta": ai.content, "pasos": pasos,
+            return {"pregunta": pregunta, "respuesta": ai.text, "pasos": pasos,
                     "recordatorios": recordatorios}
 
         for call in ai.tool_calls:
@@ -175,4 +201,4 @@ def _run(pregunta: str, llm=None, sql_llm: BaseChatModel | None = None,
     # Se alcanzó el tope: se le pide al modelo que responda con lo que ya tiene
     messages.append(HumanMessage("Ya no puedes usar más herramientas. Responde con la información que obtuviste."))
     final = (llm.bound if hasattr(llm, "bound") else llm).invoke(messages, config=cfg)
-    return {"pregunta": pregunta, "respuesta": final.content, "pasos": pasos, "tope_alcanzado": True}
+    return {"pregunta": pregunta, "respuesta": final.text, "pasos": pasos, "tope_alcanzado": True}

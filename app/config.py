@@ -15,6 +15,22 @@ class Settings:
     llm_model: str = os.getenv("LLM_MODEL", "qwen2.5:7b")
     embed_model: str = os.getenv("EMBED_MODEL", "nomic-embed-text")
 
+    # Proveedor del LLM del agente: "ollama" (local, default) o "anthropic" (Claude por API).
+    # Los embeddings siempre son locales (nomic-embed-text): el índice de ChromaDB no cambia.
+    llm_provider: str = os.getenv("LLM_PROVIDER", "ollama").lower()
+    anthropic_model: str = os.getenv("ANTHROPIC_MODEL", "claude-haiku-5-5")
+    llm_max_retries: int = int(os.getenv("LLM_MAX_RETRIES", "3"))  # 429/5xx/timeouts con backoff exponencial
+    llm_timeout_s: float = float(os.getenv("LLM_TIMEOUT_S", "60"))
+
+    # Acciones con aprobación humana: usuario de MySQL con permisos mínimos (ver db/init/03_acciones.sql)
+    mysql_actions_user: str = os.getenv("MYSQL_ACTIONS_USER", "agente_acciones")
+    mysql_actions_password: str = os.getenv("MYSQL_ACTIONS_PASSWORD", "acciones_segura_123")
+
+    # Slack (opcional): aviso con botones al crear una acción y slash command /asistente
+    slack_webhook_url: str = os.getenv("SLACK_WEBHOOK_URL", "")
+    slack_signing_secret: str = os.getenv("SLACK_SIGNING_SECRET", "")
+    slack_aprobadores: str = os.getenv("SLACK_APROBADORES", "")  # IDs de usuario de Slack separados por coma
+
     # RAG
     docs_dir: str = os.getenv("DOCS_DIR", "docs")
     chroma_dir: str = os.getenv("CHROMA_DIR", "chroma_data")

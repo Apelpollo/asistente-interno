@@ -42,8 +42,23 @@ def get_embeddings() -> Embeddings:
 
 
 def get_llm() -> BaseChatModel:
-    # temperature=0: queremos respuestas fieles al documento, no creativas
+    """LLM según LLM_PROVIDER. temperature=0: respuestas fieles al documento, no creativas.
+
+    Con "anthropic" se usa Claude por API (tool use nativo). max_retries reintenta con backoff
+    los errores transitorios (429 rate limit, 529 overloaded, 5xx, timeouts); los errores de
+    request (400, 401) no se reintentan porque fallarían igual.
+    """
+    if settings.llm_provider == "anthropic":
+        from langchain_anthropic import ChatAnthropic  # solo se importa si se usa
+
+        return ChatAnthropic(model=settings.anthropic_model, temperature=0, max_tokens=2048,
+                             max_retries=settings.llm_max_retries, timeout=settings.llm_timeout_s)
     return ChatOllama(model=settings.llm_model, base_url=settings.ollama_base_url, temperature=0)
+
+
+def modelo_activo() -> str:
+    """Nombre del modelo en uso, para trazas, evals y resultados."""
+    return settings.anthropic_model if settings.llm_provider == "anthropic" else settings.llm_model
 
 
 def get_store(embeddings: Embeddings | None = None) -> Chroma:
@@ -157,4 +172,4 @@ def answer(pregunta: str, llm: BaseChatModel | None = None, embeddings: Embeddin
         }
         for i, d in enumerate(docs, start=1)
     ]
-    return {"respuesta": result.content, "fuentes": fuentes}
+    return {"respuesta": result.text, "fuentes": fuentes}

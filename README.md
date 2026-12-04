@@ -6,6 +6,7 @@ Asistente para una empresa manufacturera de equipo electro-médico. Responde pre
 - **Datos en vivo de MySQL** mediante text-to-SQL de solo lectura. *(paso 3)*
 - Un **agente con tool calling** que decide qué herramienta usar. *(paso 4)*
 - **Voz** en español e inglés: Whisper local + Azure AI Speech. *(paso 8)*
+- **Acciones con aprobación humana**, **Claude** (Anthropic) como proveedor, **Slack** por webhooks y un **servidor MCP**. *(paso 9)*
 
 ## Estado
 
@@ -17,7 +18,8 @@ Asistente para una empresa manufacturera de equipo electro-médico. Responde pre
 - [x] Paso 6: API de producción: versionado `/v1`, autenticación por API key y rate limiting
 - [x] Paso 7: Retrieval tuning: 24 configuraciones medidas con hit@k y MRR
 - [x] Paso 8: Voz: voz → texto (Whisper local) → agente → voz (Azure AI Speech)
-- [ ] Paso 9: Demo y diagrama
+- [x] Paso 9: Acciones con aprobación humana, proveedor Anthropic, webhooks de Slack y servidor MCP
+- [ ] Paso 10: Demo y diagrama
 
 ## Cómo correrlo
 
@@ -288,6 +290,110 @@ curl -X POST http://localhost:8000/v1/voz/preguntar \
 | **Errores claros** | Audio vacío o ilegible → `422`; más de 10 MB → `413`; falla de Azure → `502`; sin llave de Azure → respuesta solo en texto |
 
 Ejemplo real: *"¿Cuántos meses de garantía tienen las bombas de infusión?"* → Whisper transcribe exacto (idioma `es`, confianza 0.98) → el agente usa `buscar_documentos` → *"18 meses en partes y mano de obra, desde la fecha de entrega"* (PG-03) → MP3 con la respuesta.
+
+## Acciones, Claude, Slack y MCP (paso 9)
+
+Hasta el paso 8 el asistente solo leía. Aquí puede **pedir** un cambio, pero quien decide es una persona.
+
+```
+usuario / Slack / cliente MCP
+        │  "retén la orden 2, salió con defecto crítico"
+        ▼
+agente (Ollama o Claude) ──► proponer_cambio_estado_orden(orden_id, estado_nuevo, motivo)
+                                  │ 1. Pydantic valida la salida del modelo (tipos, estados válidos, motivo)
+                                  │ 2. estado ACTUAL leído de la base + reglas de transición
+                                  │ 3. INSERT en acciones_pendientes (índice único: sin duplicados)
+                                  ▼
+                     Slack: mensaje con botones Aprobar / Rechazar  (webhook saliente, con reintentos)
+                                  │
+              persona da clic ────┘  POST /slack/interacciones (firma HMAC verificada)
+                                  ▼     o POST /v1/acciones/{id}/aprobar
+                     UPDATE ... WHERE id = ? AND estado = <estado al proponer>   (usuario agente_acciones)
+```
+
+### Acciones con aprobación humana
+
+| Decisión | Por qué |
+|---|---|
+| **El LLM no tiene herramienta de escritura**, solo `proponer_cambio_estado_orden` | Aunque lo convenzan con prompt injection ("apruébalo tú mismo"), lo más que logra es una solicitud pendiente |
+| **Validación de la salida del modelo** con Pydantic | Ids negativos, estados inventados (`"borrada"`) o motivos vacíos se rechazan antes de tocar la base; el error regresa al modelo para que lo explique |
+| **Reglas de transición en código** (`retenida → terminada` no existe) | El estado actual se lee de la base, no de lo que diga el modelo |
+| **Usuario `agente_acciones`** con permisos por columna | Solo puede registrar/resolver solicitudes y cambiar `estado` y `fecha_fin` de órdenes. `DELETE FROM pedidos` → *command denied* |
+| **Índice único sobre una columna generada** (`orden:estado` solo mientras está pendiente) | Si el modelo propone dos veces, o Slack reintenta, no se duplican solicitudes |
+| **Concurrencia optimista** al aprobar | Si la orden cambió desde que se propuso, la solicitud queda `fallida` en lugar de aplicar un cambio sobre datos viejos |
+| **`SELECT ... FOR UPDATE` + idempotencia** | Doble clic o dos supervisores al mismo tiempo: el segundo ve que ya se resolvió |
+
+Endpoints: `GET /v1/acciones`, `POST /v1/acciones` (sin LLM), `POST /v1/acciones/{id}/aprobar`, `POST /v1/acciones/{id}/rechazar`.
+
+Si ya tenías el volumen de MySQL de pasos anteriores, el script nuevo no corre solo. Aplícalo a mano:
+
+```powershell
+# PowerShell
+Get-Content db/init/03_acciones.sql | docker compose exec -T db mysql -uroot -p<MYSQL_ROOT_PASSWORD> planta
+```
+
+### Claude como proveedor (Anthropic tool use)
+
+`LLM_PROVIDER=anthropic` + `ANTHROPIC_API_KEY` cambia el modelo del agente y del text-to-SQL a Claude, con tool use nativo
+y las mismas herramientas. Los embeddings siguen locales (el índice de ChromaDB no cambia).
+`max_retries=3` reintenta con backoff los errores transitorios (429, 529 overloaded, 5xx, timeouts).
+El agente lee `message.text` en lugar de `message.content`, porque Claude devuelve el contenido como bloques.
+
+Comparar proveedores con las mismas evals (15 casos + 3 de acciones):
+
+```bash
+docker compose exec api python -m evals.run_evals --etiqueta ollama        # LLM_PROVIDER=ollama
+docker compose exec api python -m evals.run_evals --etiqueta claude        # LLM_PROVIDER=anthropic
+```
+
+Los casos `accion` miden `accion_ok` (quedó la solicitud esperada) e `integridad_bd` (la orden NO cambió sin aprobación).
+
+### Slack por webhooks
+
+| Webhook | Dirección | Detalles |
+|---|---|---|
+| Incoming Webhook (`SLACK_WEBHOOK_URL`) | saliente | Mensaje con botones al crear una solicitud. 3 intentos con backoff ante 429/5xx/red, respetando `Retry-After`; un 4xx no se reintenta. Si falla, la solicitud sigue en `/v1/acciones` |
+| `POST /slack/interacciones` | entrante | Clic en Aprobar/Rechazar. Solo usuarios en `SLACK_APROBADORES`. Reemplaza el mensaje con el resultado |
+| `POST /slack/comandos` | entrante | `/asistente <pregunta>`: responde en < 3 s ("Consultando…") y el agente contesta después en el canal vía `response_url`. Ignora reintentos (`X-Slack-Retry-Num`) |
+
+Los entrantes no usan API key: se autentican con la **firma HMAC-SHA256** de Slack (`SLACK_SIGNING_SECRET`)
+y rechazan timestamps de más de 5 minutos (anti-replay).
+
+Configuración en api.slack.com → *Create App*: activar **Incoming Webhooks**, **Interactivity** (URL `https://<tu-host>/slack/interacciones`)
+y un **Slash Command** `/asistente` (URL `https://<tu-host>/slack/comandos`). En local, exponer el puerto 8000 con un túnel
+(`cloudflared tunnel --url http://localhost:8000` o ngrok).
+
+### Servidor MCP
+
+`app/mcp_server.py` expone el asistente a cualquier cliente MCP (Claude Desktop, Claude Code, Cursor) por stdio:
+`buscar_documentos`, `consultar_base_datos`, `preguntar_agente`, `listar_acciones_pendientes`, `proponer_cambio_estado_orden`.
+Las de lectura llevan `read_only_hint`. **No hay herramienta para aprobar**: ni un cliente MCP puede saltarse la aprobación humana.
+
+Claude Desktop (`claude_desktop_config.json`), con `docker compose` levantado:
+
+```json
+{
+  "mcpServers": {
+    "asistente-interno": {
+      "command": "docker",
+      "args": ["compose", "-f", "C:\\ruta\\a\\asistente-interno\\docker-compose.yml",
+               "exec", "-T", "api", "python", "-m", "app.mcp_server"]
+    }
+  }
+}
+```
+
+Claude Code: `claude mcp add asistente-interno -- docker compose exec -T api python -m app.mcp_server`
+
+### Tests
+
+```bash
+docker compose exec api python -m pytest -q
+```
+
+33 tests sin MySQL, Ollama ni Slack: reglas de transición, validación de la salida del modelo, firma de Slack
+(válida, alterada, vieja), reintentos (5xx, 429 con `Retry-After`, red, 4xx sin reintento), endpoints de Slack,
+el agente con un LLM falso (incluido el contenido en bloques de Claude) y la lista de herramientas MCP.
 
 ## Datos de ejemplo
 

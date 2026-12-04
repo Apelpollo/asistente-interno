@@ -1,21 +1,22 @@
 """API del asistente interno."""
-from urllib.parse import quote
+import json
+from urllib.parse import parse_qs, quote
 
-from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from slowapi import _rate_limit_exceeded_handler  # NUEVO
 from slowapi.errors import RateLimitExceeded  # NUEVO
 from slowapi.middleware import SlowAPIMiddleware  # NUEVO
 
-from app import agent, db, rag, sql_agent, voice
+from app import acciones, agent, db, rag, slack, sql_agent, voice
 from app.ratelimit import limiter  # NUEVO
 from app.security import require_api_key  # NUEVO
 
 app = FastAPI(
     title="Asistente interno",
     description="Asistente con RAG sobre documentos internos y agente SQL de solo lectura sobre MySQL.",
-    version="0.6.0",
+    version="0.7.0",
 )
 
 # NUEVO: rate limiting global
@@ -187,6 +188,122 @@ def voz_preguntar(request: Request, audio: UploadFile = File(...), formato: str 
         "X-Transcripcion": quote(stt["texto"]),          # URL-encoded: los headers no aceptan acentos
         "X-Respuesta": quote(r["respuesta"][:1500]),
     })
+
+
+# ---------- Paso 9: acciones con aprobación humana ----------
+
+class Propuesta(BaseModel):
+    orden_id: int = Field(..., gt=0, examples=[2])
+    estado_nuevo: str = Field(..., examples=["retenida"])
+    motivo: str = Field(..., examples=["Inspección con defecto crítico en el lote; aplicar PR-07."])
+
+
+class Resolucion(BaseModel):
+    por: str = Field(..., min_length=2, max_length=80, examples=["supervisor.calidad"])
+    comentario: str | None = Field(None, max_length=300)
+
+
+@api.get("/acciones")
+def acciones_listar(estado: str | None = "pendiente"):
+    """Solicitudes de cambio (default: pendientes). estado=aprobada|rechazada|fallida, o vacío para todas."""
+    return acciones.listar(estado or None)
+
+
+@api.post("/acciones", status_code=201)
+@limiter.limit("20/minute")
+def acciones_proponer(request: Request, body: Propuesta):
+    """Crear una solicitud a mano (sin LLM). Pasa por las mismas validaciones que la del agente."""
+    try:
+        return acciones.proponer(body.orden_id, body.estado_nuevo, body.motivo, origen="api")
+    except acciones.AccionInvalida as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+def _resolver(accion_id: int, aprobar: bool, body: Resolucion):
+    try:
+        return acciones.resolver(accion_id, aprobar=aprobar, por=f"api:{body.por}", comentario=body.comentario)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"No existe la solicitud {accion_id}.")
+
+
+@api.post("/acciones/{accion_id}/aprobar")
+def acciones_aprobar(accion_id: int, body: Resolucion):
+    """Aprueba y aplica el cambio (solo si la orden sigue en el estado en que se propuso). Idempotente."""
+    return _resolver(accion_id, True, body)
+
+
+@api.post("/acciones/{accion_id}/rechazar")
+def acciones_rechazar(accion_id: int, body: Resolucion):
+    return _resolver(accion_id, False, body)
+
+
+# ---------- Paso 9: webhooks de Slack ----------
+# Sin API key (Slack no la manda): se autentican con la firma HMAC de Slack.
+
+async def _cuerpo_firmado(request: Request) -> bytes:
+    cuerpo = await request.body()
+    if not slack.firma_valida(cuerpo, request.headers.get("X-Slack-Request-Timestamp"),
+                              request.headers.get("X-Slack-Signature")):
+        raise HTTPException(status_code=401, detail="Firma de Slack inválida o expirada.")
+    return cuerpo
+
+
+def _resolver_desde_slack(accion_id: int, aprobar: bool, usuario: str, response_url: str):
+    try:
+        a = acciones.resolver(accion_id, aprobar=aprobar, por=f"slack:{usuario}")
+        slack.publicar(response_url, {"replace_original": True, "text": f"Solicitud #{accion_id} {a['estado']}",
+                                      "blocks": slack.bloques_resuelta(a)})
+    except Exception as e:  # noqa: BLE001
+        slack.publicar(response_url, {"replace_original": False, "response_type": "ephemeral",
+                                      "text": f"No se pudo resolver la solicitud #{accion_id}: {e}"})
+
+
+@app.post("/slack/interacciones")
+async def slack_interacciones(request: Request, tareas: BackgroundTasks):
+    """Clic en Aprobar / Rechazar. Se responde 200 al instante; la resolución corre en segundo plano."""
+    cuerpo = await _cuerpo_firmado(request)
+    payload = json.loads(parse_qs(cuerpo.decode())["payload"][0])
+    usuario = payload.get("user", {})
+    response_url = payload.get("response_url", "")
+
+    for accion in payload.get("actions", []):
+        if accion.get("action_id") not in ("aprobar", "rechazar"):
+            continue
+        if not slack.es_aprobador(usuario.get("id", "")):
+            tareas.add_task(slack.publicar, response_url, {
+                "replace_original": False, "response_type": "ephemeral",
+                "text": "No tienes permiso para aprobar solicitudes."})
+            continue
+        tareas.add_task(_resolver_desde_slack, int(accion["value"]), accion["action_id"] == "aprobar",
+                        usuario.get("username") or usuario.get("name") or usuario.get("id", "?"), response_url)
+    return Response(status_code=200)
+
+
+def _responder_comando(pregunta: str, usuario: str, response_url: str):
+    try:
+        r = agent.run(pregunta, origen="slack")
+        texto = f"*{usuario}* preguntó: _{pregunta}_\n\n{r['respuesta']}"
+        herramientas = sorted({p["herramienta"] for p in r["pasos"]})
+        if herramientas:
+            texto += f"\n\n_herramientas: {', '.join(herramientas)}_"
+        slack.publicar(response_url, {"response_type": "in_channel", "text": texto})
+    except Exception as e:  # noqa: BLE001
+        slack.publicar(response_url, {"response_type": "ephemeral", "text": f"El asistente falló: {e}"})
+
+
+@app.post("/slack/comandos")
+async def slack_comandos(request: Request, tareas: BackgroundTasks):
+    """Slash command `/asistente <pregunta>`. Slack exige respuesta en < 3 s: se confirma de inmediato
+    y el agente contesta después en el canal (response_url)."""
+    cuerpo = await _cuerpo_firmado(request)
+    if request.headers.get("X-Slack-Retry-Num"):
+        return Response(status_code=200)  # Slack reintentó: ya lo estamos procesando, no duplicar
+    form = {k: v[0] for k, v in parse_qs(cuerpo.decode()).items()}
+    pregunta = form.get("text", "").strip()
+    if len(pregunta) < 3:
+        return {"response_type": "ephemeral", "text": "Uso: `/asistente ¿qué orden está retenida?`"}
+    tareas.add_task(_responder_comando, pregunta, form.get("user_name", "?"), form.get("response_url", ""))
+    return {"response_type": "ephemeral", "text": f"Consultando: _{pregunta}_ …"}
 
 
 # Siempre al final, después de definir todas las rutas

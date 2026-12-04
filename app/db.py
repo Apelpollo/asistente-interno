@@ -18,6 +18,22 @@ def get_connection() -> pymysql.connections.Connection:
     )
 
 
+def get_actions_connection() -> pymysql.connections.Connection:
+    """Conexión con `agente_acciones`: solo puede registrar/resolver solicitudes y cambiar
+    el estado de una orden. Se usa únicamente desde app/acciones.py, nunca desde el LLM."""
+    return pymysql.connect(
+        host=settings.mysql_host,
+        port=settings.mysql_port,
+        user=settings.mysql_actions_user,
+        password=settings.mysql_actions_password,
+        database=settings.mysql_database,
+        cursorclass=DictCursor,
+        charset="utf8mb4",
+        connect_timeout=5,
+        autocommit=False,
+    )
+
+
 def run_query(sql: str, params: tuple | None = None) -> list[dict]:
     with get_connection() as conn, conn.cursor() as cur:
         cur.execute(sql, params)
